@@ -1,0 +1,34 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "board_hw.c"
+        "fw_store.c"
+        "usb_flasher.c"
+        "usb_upload.c"
+        "wifi_web.c"
+        "ui_workbench.c"
+        "font_cjk_18.c"
+        "font_cjk_14.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        nvs_flash
+        esp_event
+        esp_netif
+        esp_http_server
+        esp_timer
+        esp_driver_usb_serial_jtag
+        fatfs
+        wear_levelling
+        cjson
+        esp_wifi
+        m5stack_tab5
+        esp-serial-flasher
+        usb
+        usb_host_cdc_acm
+        usb_host_cp210x_vcp
+        usb_host_ch34x_vcp
+        usb_host_ftdi_vcp
+        esp_wifi_remote
+        esp_hosted
+)
