@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -14,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "esp_rom_md5.h"
 #include "bsp/m5stack_tab5.h"
 
 #include "usb/usb_host.h"
@@ -33,6 +36,7 @@ static const char *TAG = "usb_flasher";
 #define WCH_CH9102_PID      0x55D4
 
 #define FLASH_CHUNK_SIZE    4096
+#define READ_CHUNK_SIZE     65536
 #define AUTO_UNPLUG_MIN_MS  1500
 #define AUTO_COOLDOWN_MS    3500
 
@@ -41,6 +45,7 @@ typedef enum {
     CMD_USB_DETACH,
     CMD_IDENTIFY,
     CMD_FLASH,
+    CMD_READ_FLASH,
     CMD_ERASE,
     CMD_RESET_TARGET,
     CMD_VBUS_CYCLE,
@@ -50,6 +55,9 @@ typedef struct {
     worker_cmd_type_t type;
     uint16_t vid;
     uint16_t pid;
+    uint32_t read_offset;
+    uint32_t read_size;
+    bool read_trim_ff;
 } worker_cmd_t;
 
 typedef struct {
@@ -61,6 +69,20 @@ static SemaphoreHandle_t s_lock = NULL;
 static QueueHandle_t s_cmd_queue = NULL;
 static StreamBufferHandle_t s_rx_stream = NULL;
 static cdc_acm_dev_hdl_t s_dev_hdl = NULL;
+
+/* High-speed read-ahead cache to avoid per-byte FreeRTOS StreamBuffer lock in SLIP_receive_packet */
+static uint8_t s_rx_cache[2048];
+static size_t  s_rx_pos = 0;
+static size_t  s_rx_len = 0;
+
+static inline void rx_stream_reset(void)
+{
+    s_rx_pos = 0;
+    s_rx_len = 0;
+    if (s_rx_stream) {
+        xStreamBufferReset(s_rx_stream);
+    }
+}
 
 static volatile bool s_loader_active = false;
 static volatile bool s_dev_disconnected = false;
@@ -76,7 +98,7 @@ static flasher_status_t s_status = {
     .auto_flash = false,
     .auto_monitor = true,
     .verify_md5 = true,
-    .flash_baud = 460800,
+    .flash_baud = 921600,
     .monitor_baud = 115200,
     .state = FLASHER_STATE_IDLE,
 };
@@ -210,9 +232,7 @@ static esp_loader_error_t port_init(esp_loader_port_t *port)
     if (!s_dev_hdl || s_dev_disconnected) {
         return ESP_LOADER_ERROR_FAIL;
     }
-    if (s_rx_stream) {
-        xStreamBufferReset(s_rx_stream);
-    }
+    rx_stream_reset();
     return ESP_LOADER_SUCCESS;
 }
 
@@ -234,9 +254,7 @@ static void port_reset_target(esp_loader_port_t *port)
     if (!s_dev_hdl || s_dev_disconnected) {
         return;
     }
-    if (s_rx_stream) {
-        xStreamBufferReset(s_rx_stream);
-    }
+    rx_stream_reset();
     cdc_acm_host_set_control_line_state(s_dev_hdl, false, true);
     vTaskDelay(pdMS_TO_TICKS(100));
     cdc_acm_host_set_control_line_state(s_dev_hdl, false, false);
@@ -248,9 +266,7 @@ static void port_enter_bootloader(esp_loader_port_t *port)
     if (!s_dev_hdl || s_dev_disconnected) {
         return;
     }
-    if (s_rx_stream) {
-        xStreamBufferReset(s_rx_stream);
-    }
+    rx_stream_reset();
 
     if (is_jtag_bridge()) {
         /* Espressif native USB-Serial/JTAG bootloader entry sequence */
@@ -304,26 +320,52 @@ static esp_loader_error_t port_read(esp_loader_port_t *port, uint8_t *data,
                                     uint16_t size, uint32_t timeout)
 {
     (void)port;
+    /* Ultra-fast path for SLIP 1-byte reads hitting local read-ahead cache */
+    if (size == 1 && s_rx_pos < s_rx_len) {
+        *data = s_rx_cache[s_rx_pos++];
+        return ESP_LOADER_SUCCESS;
+    }
+
     if (!s_dev_hdl || s_dev_disconnected || !s_rx_stream) {
         return ESP_LOADER_ERROR_FAIL;
     }
-    size_t got = 0;
-    int64_t deadline = esp_timer_get_time() + (int64_t)timeout * 1000LL;
 
+    size_t got = 0;
+    if (s_rx_pos < s_rx_len) {
+        size_t avail = s_rx_len - s_rx_pos;
+        size_t take = (avail < size) ? avail : size;
+        memcpy(data, s_rx_cache + s_rx_pos, take);
+        s_rx_pos += take;
+        got += take;
+        if (got == size) {
+            return ESP_LOADER_SUCCESS;
+        }
+    }
+
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout * 1000LL;
     while (got < size) {
         if (s_dev_disconnected) {
             return ESP_LOADER_ERROR_FAIL;
         }
         int64_t rem_ms = (deadline - esp_timer_get_time()) / 1000LL;
-        if (rem_ms <= 0 && got == 0) {
+        if (rem_ms <= 0) {
             return ESP_LOADER_ERROR_TIMEOUT;
         }
-        TickType_t wait_ticks = (rem_ms > 0) ? pdMS_TO_TICKS((uint32_t)rem_ms) : 0;
-        size_t n = xStreamBufferReceive(s_rx_stream, data + got, size - got, wait_ticks);
-        if (n == 0) {
+        TickType_t wait_ticks = pdMS_TO_TICKS((uint32_t)rem_ms);
+        if (wait_ticks == 0) wait_ticks = 1;
+
+        /* Refill local cache in a single StreamBuffer burst */
+        s_rx_pos = 0;
+        s_rx_len = xStreamBufferReceive(s_rx_stream, s_rx_cache, sizeof(s_rx_cache), wait_ticks);
+        if (s_rx_len == 0) {
             return ESP_LOADER_ERROR_TIMEOUT;
         }
-        got += n;
+
+        size_t need = size - got;
+        size_t take = (s_rx_len < need) ? s_rx_len : need;
+        memcpy(data + got, s_rx_cache, take);
+        s_rx_pos = take;
+        got += take;
     }
     return ESP_LOADER_SUCCESS;
 }
@@ -426,7 +468,7 @@ static bool open_usb_device(uint16_t vid, uint16_t pid)
     const cdc_acm_host_device_config_t dev_cfg = {
         .connection_timeout_ms = 1500,
         .out_buffer_size       = 8192,
-        .in_buffer_size        = 2048,
+        .in_buffer_size        = 4096,
         .event_cb              = on_usb_dev_event,
         .data_cb               = on_usb_rx_data,
         .user_arg              = NULL,
@@ -525,7 +567,7 @@ static esp_loader_error_t connect_and_probe(esp_loader_t *loader, usb_loader_por
 
     apply_line_coding(115200);
     s_loader_active = true;
-    xStreamBufferReset(s_rx_stream);
+    rx_stream_reset();
 
     esp_loader_error_t err = esp_loader_init_serial(loader, &port->base);
     if (err != ESP_LOADER_SUCCESS) {
@@ -895,6 +937,674 @@ static void do_flash(const fw_entry_t *fw)
     }
 }
 
+/* ==================== High-Speed Pipelined Stub Flash Reader ==================== */
+
+static esp_loader_error_t slip_tx_frame_fast(const uint8_t *raw, size_t len, uint32_t timeout_ms)
+{
+    uint8_t enc[96];
+    if (len * 2 + 2 > sizeof(enc)) return ESP_LOADER_ERROR_INVALID_PARAM;
+    size_t p = 0;
+    enc[p++] = 0xC0;
+    for (size_t i = 0; i < len; i++) {
+        if (raw[i] == 0xC0) {
+            enc[p++] = 0xDB; enc[p++] = 0xDC;
+        } else if (raw[i] == 0xDB) {
+            enc[p++] = 0xDB; enc[p++] = 0xDD;
+        } else {
+            enc[p++] = raw[i];
+        }
+    }
+    enc[p++] = 0xC0;
+    esp_err_t err = cdc_acm_host_data_tx_blocking(s_dev_hdl, enc, p, timeout_ms);
+    if (err == ESP_OK) return ESP_LOADER_SUCCESS;
+    if (err == ESP_ERR_TIMEOUT) return ESP_LOADER_ERROR_TIMEOUT;
+    return ESP_LOADER_ERROR_FAIL;
+}
+
+static inline bool rx_cache_get_byte(uint8_t *out, int64_t deadline_us)
+{
+    if (s_rx_pos < s_rx_len) {
+        *out = s_rx_cache[s_rx_pos++];
+        return true;
+    }
+    if (!s_dev_hdl || s_dev_disconnected || !s_rx_stream) {
+        return false;
+    }
+    int64_t rem_ms = (deadline_us - esp_timer_get_time()) / 1000LL;
+    if (rem_ms <= 0) return false;
+    TickType_t ticks = pdMS_TO_TICKS((uint32_t)rem_ms);
+    if (ticks == 0) ticks = 1;
+    s_rx_pos = 0;
+    s_rx_len = xStreamBufferReceive(s_rx_stream, s_rx_cache, sizeof(s_rx_cache), ticks);
+    if (s_rx_len == 0) return false;
+    *out = s_rx_cache[s_rx_pos++];
+    return true;
+}
+
+static esp_loader_error_t slip_rx_packet_fast(uint8_t *dst, size_t max_len, size_t *out_len, uint32_t timeout_ms)
+{
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000LL;
+    uint8_t b = 0;
+    do {
+        if (!rx_cache_get_byte(&b, deadline)) {
+            return s_dev_disconnected ? ESP_LOADER_ERROR_FAIL : ESP_LOADER_ERROR_TIMEOUT;
+        }
+    } while (b != 0xC0);
+
+    do {
+        if (!rx_cache_get_byte(&b, deadline)) {
+            return s_dev_disconnected ? ESP_LOADER_ERROR_FAIL : ESP_LOADER_ERROR_TIMEOUT;
+        }
+    } while (b == 0xC0);
+
+    size_t n = 0;
+    while (1) {
+        if (b == 0xC0) {
+            *out_len = n;
+            return ESP_LOADER_SUCCESS;
+        }
+        if (b == 0xDB) {
+            if (!rx_cache_get_byte(&b, deadline)) {
+                return s_dev_disconnected ? ESP_LOADER_ERROR_FAIL : ESP_LOADER_ERROR_TIMEOUT;
+            }
+            if (b == 0xDC) b = 0xC0;
+            else if (b == 0xDD) b = 0xDB;
+            else return ESP_LOADER_ERROR_INVALID_RESPONSE;
+        }
+        if (n < max_len) {
+            dst[n++] = b;
+        }
+        if (!rx_cache_get_byte(&b, deadline)) {
+            return s_dev_disconnected ? ESP_LOADER_ERROR_FAIL : ESP_LOADER_ERROR_TIMEOUT;
+        }
+    }
+}
+
+/* Single-command pipelined stub READ_FLASH (0xD2, block=4KB, max_inflight=8 -> 32KB pipeline!) */
+static esp_loader_error_t pipelined_stub_read_flash(uint32_t offset, uint32_t read_len,
+                                                    uint8_t *psram_buf, FILE *stream_fp,
+                                                    uint8_t *chunk_buf, int64_t t_start)
+{
+    const uint32_t pkt_sz = 4096U;
+    const uint32_t max_inflight = 8U;
+
+    uint8_t cmd[24];
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = 0x00; /* WRITE_DIRECTION */
+    cmd[1] = 0xD2; /* READ_FLASH_STUB */
+    cmd[2] = 16;   /* payload size = 16 bytes */
+    cmd[3] = 0;
+    memcpy(cmd + 8,  &offset,       4);
+    memcpy(cmd + 12, &read_len,     4);
+    memcpy(cmd + 16, &pkt_sz,       4);
+    memcpy(cmd + 20, &max_inflight, 4);
+
+    esp_loader_error_t err = slip_tx_frame_fast(cmd, sizeof(cmd), 1500);
+    if (err != ESP_LOADER_SUCCESS) return err;
+
+    /* Read initial command response packet */
+    uint8_t resp[32];
+    size_t rlen = 0;
+    err = slip_rx_packet_fast(resp, sizeof(resp), &rlen, 3000);
+    if (err != ESP_LOADER_SUCCESS) return err;
+    if (rlen < 10 || resp[0] != 0x01 || resp[1] != 0xD2 || resp[rlen - 2] != 0x00) {
+        return ESP_LOADER_ERROR_INVALID_RESPONSE;
+    }
+
+    struct MD5Context md5;
+    esp_rom_md5_init(&md5);
+
+    uint32_t done = 0;
+    int64_t t_last_ui = 0;
+
+    while (done < read_len) {
+        if (s_dev_disconnected) {
+            return ESP_LOADER_ERROR_FAIL;
+        }
+        uint32_t want = read_len - done;
+        if (want > pkt_sz) want = pkt_sz;
+
+        uint8_t *dst = psram_buf ? (psram_buf + done) : chunk_buf;
+        size_t got = 0;
+        err = slip_rx_packet_fast(dst, want, &got, 4000);
+        if (err != ESP_LOADER_SUCCESS) {
+            ui_post_log("[READ] Packet RX failed at 0x%lX: %s",
+                        (unsigned long)(offset + done), loader_err_str(err));
+            return err;
+        }
+        if (got != want) {
+            ui_post_log("[READ] Short packet at 0x%lX: got %u exp %lu",
+                        (unsigned long)(offset + done), (unsigned)got, (unsigned long)want);
+            return ESP_LOADER_ERROR_INVALID_RESPONSE;
+        }
+
+        esp_rom_md5_update(&md5, dst, got);
+
+        if (stream_fp) {
+            if (fwrite(dst, 1, got, stream_fp) != got) {
+                return ESP_LOADER_ERROR_FAIL;
+            }
+        }
+
+        done += (uint32_t)got;
+
+        /* Send 4-byte cumulative ACK in a single USB transfer to keep 8-packet pipeline full */
+        uint8_t ack[4];
+        memcpy(ack, &done, 4);
+        err = slip_tx_frame_fast(ack, sizeof(ack), 1500);
+        if (err != ESP_LOADER_SUCCESS) {
+            return err;
+        }
+
+        int64_t now = esp_timer_get_time();
+        if (now - t_last_ui > 150000 || done == read_len) {
+            t_last_ui = now;
+            uint32_t elapsed_ms = (uint32_t)((now - t_start) / 1000LL);
+            float kbps = (elapsed_ms > 50) ? ((float)done / (float)elapsed_ms) : 0.0f;
+            uint8_t pct = (uint8_t)((uint64_t)done * 100ULL / read_len);
+
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_status.bytes_written = done;
+            s_status.progress_pct = pct;
+            s_status.elapsed_ms = elapsed_ms;
+            s_status.speed_kbps = kbps;
+            snprintf(s_status.status_msg, sizeof(s_status.status_msg),
+                     "Reading %u%% (%.0f KB/s) - %lu/%lu KB",
+                     pct, kbps, (unsigned long)(done / 1024U), (unsigned long)(read_len / 1024U));
+            xSemaphoreGive(s_lock);
+            ui_notify_flasher_changed();
+        }
+    }
+
+    /* Receive final 16-byte MD5 digest from stub */
+    uint8_t md5_calc[16];
+    uint8_t md5_recv[16];
+    esp_rom_md5_final(md5_calc, &md5);
+    size_t mlen = 0;
+    err = slip_rx_packet_fast(md5_recv, sizeof(md5_recv), &mlen, 4000);
+    if (err != ESP_LOADER_SUCCESS) return err;
+    if (mlen != 16 || memcmp(md5_calc, md5_recv, 16) != 0) {
+        ui_post_log("[READ] MD5 mismatch after pipelined dump!");
+        return ESP_LOADER_ERROR_INVALID_MD5;
+    }
+
+    return ESP_LOADER_SUCCESS;
+}
+
+/* ==================== Smart Partition-Table & Image-End Probe ==================== */
+
+static inline uint32_t rd_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Walk an ESP image header at app_offset to compute its exact real byte size (returns 0 if empty/invalid). */
+static uint32_t probe_esp_app_image_size(esp_loader_t *loader, uint32_t app_offset, uint32_t part_size)
+{
+    uint8_t hdr[24];
+    if (esp_loader_flash_read(loader, hdr, app_offset, sizeof(hdr)) != ESP_LOADER_SUCCESS) {
+        return 0;
+    }
+    if (hdr[0] != 0xE9) {
+        return 0; /* Empty or non-ESP app image */
+    }
+    uint8_t seg_cnt = hdr[1];
+    uint8_t hash_appended = hdr[23];
+    if (seg_cnt == 0 || seg_cnt > 32) {
+        return 0;
+    }
+
+    uint32_t pos = app_offset + 24U;
+    uint32_t limit = app_offset + part_size;
+    for (uint8_t i = 0; i < seg_cnt; i++) {
+        if (pos + 8U > limit) return 0;
+        uint8_t sh[8];
+        if (esp_loader_flash_read(loader, sh, pos, sizeof(sh)) != ESP_LOADER_SUCCESS) {
+            return 0;
+        }
+        uint32_t seg_len = rd_le32(sh + 4);
+        if (seg_len > part_size || pos + 8U + seg_len > limit) {
+            return 0;
+        }
+        pos += 8U + seg_len;
+    }
+
+    /* 16-byte padding + 1 checksum byte, plus optional 32-byte SHA256 digest */
+    uint32_t rel = pos - app_offset;
+    rel = (rel + 16U) & ~15U;
+    if (hash_appended == 1) {
+        rel += 32U;
+    }
+    /* Round up to 4KB flash sector boundary */
+    rel = (rel + 4095U) & ~4095U;
+    if (rel > part_size) rel = part_size;
+    return rel;
+}
+
+/* Parse ESP32 partition table at 0x8000 (or 0x9000) to find exact end address of valid firmware. */
+static uint32_t probe_smart_read_end(esp_loader_t *loader, uint32_t chip_flash)
+{
+    uint8_t *pt = malloc(3072);
+    if (!pt) return 0;
+
+    uint32_t pt_off = 0x8000U;
+    bool found_pt = false;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        pt_off = (attempt == 0) ? 0x8000U : 0x9000U;
+        if (pt_off + 3072U > chip_flash) break;
+        if (esp_loader_flash_read(loader, pt, pt_off, 3072U) == ESP_LOADER_SUCCESS) {
+            if (pt[0] == 0xAA && pt[1] == 0x50) {
+                found_pt = true;
+                break;
+            }
+        }
+    }
+
+    if (!found_pt) {
+        free(pt);
+        ui_post_log("[SMART] No ESP partition table at 0x8000/0x9000, using 4MB fallback");
+        return 0;
+    }
+
+    uint32_t smart_end = pt_off + 0x1000U; /* Always include bootloader + partition table */
+    int app_found = 0;
+
+    for (uint32_t off = 0; off + 32U <= 3072U; off += 32U) {
+        const uint8_t *e = pt + off;
+        if (e[0] != 0xAA || e[1] != 0x50) {
+            break; /* End of partition table (MD5 entry 0xEB 0xEB or 0xFF) */
+        }
+        uint8_t ptype = e[2];
+        uint8_t psub  = e[3];
+        uint32_t p_addr = rd_le32(e + 4);
+        uint32_t p_size = rd_le32(e + 8);
+        char pname[17];
+        memcpy(pname, e + 12, 16);
+        pname[16] = '\0';
+
+        if (p_addr >= chip_flash || p_size == 0) continue;
+        if (p_addr + p_size > chip_flash) p_size = chip_flash - p_addr;
+
+        if (ptype == 0x00) { /* App partition */
+            uint32_t real_sz = probe_esp_app_image_size(loader, p_addr, p_size);
+            if (real_sz > 0) {
+                app_found++;
+                uint32_t end = p_addr + real_sz;
+                if (end > smart_end) smart_end = end;
+                ui_post_log("[SMART] App '%s' @ 0x%lX: real=%lu KB (part=%lu KB)",
+                            pname, (unsigned long)p_addr,
+                            (unsigned long)(real_sz / 1024U), (unsigned long)(p_size / 1024U));
+            } else {
+                ui_post_log("[SMART] App '%s' @ 0x%lX: empty, skipped", pname, (unsigned long)p_addr);
+            }
+        } else if (ptype == 0x01 && (psub == 0x00 || psub == 0x01 || psub == 0x02)) {
+            /* Include small metadata partitions (otadata / phy / nvs) if <= 128KB */
+            if (p_size <= 128U * 1024U) {
+                uint32_t end = p_addr + p_size;
+                if (end > smart_end) smart_end = end;
+            }
+        } else if (ptype == 0x01) {
+            ui_post_log("[SMART] Data '%s' @ 0x%lX (%lu KB): skipped (use Full for FS)",
+                        pname, (unsigned long)p_addr, (unsigned long)(p_size / 1024U));
+        }
+    }
+
+    free(pt);
+    if (app_found == 0) {
+        ui_post_log("[SMART] No valid 0xE9 app image found, using 4MB fallback");
+        return 0;
+    }
+
+    smart_end = (smart_end + 4095U) & ~4095U;
+    if (smart_end > chip_flash) smart_end = chip_flash;
+    ui_post_log("[SMART] Exact firmware range: 0x0 .. 0x%lX (%lu KB / %lu MB chip)",
+                (unsigned long)smart_end,
+                (unsigned long)(smart_end / 1024U),
+                (unsigned long)(chip_flash / (1024U * 1024U)));
+    return smart_end;
+}
+
+static void format_size_tag(uint32_t bytes, char *out, size_t out_sz)
+{
+    if (bytes >= 1024U * 1024U && (bytes % (1024U * 1024U)) == 0) {
+        snprintf(out, out_sz, "%luMB", (unsigned long)(bytes / (1024U * 1024U)));
+    } else {
+        snprintf(out, out_sz, "%luKB", (unsigned long)((bytes + 1023U) / 1024U));
+    }
+}
+
+static void build_unique_dump_path(const char *base_dir, const char *chip, const char *mac,
+                                   uint32_t offset, uint32_t save_bytes,
+                                   char *out_path, size_t out_path_sz,
+                                   char *out_name, size_t out_name_sz)
+{
+    /* Extract last 4 hex chars of MAC (e.g. "A1:B2:C3:D4:E5:F6" -> "E5F6") */
+    char mac4[8] = "0000";
+    if (mac && strlen(mac) >= 5) {
+        size_t len = strlen(mac);
+        char clean[16];
+        size_t ci = 0;
+        for (size_t i = 0; i < len && ci < sizeof(clean) - 1; i++) {
+            if (mac[i] != ':') clean[ci++] = mac[i];
+        }
+        clean[ci] = '\0';
+        if (ci >= 4) {
+            snprintf(mac4, sizeof(mac4), "%s", clean + (ci - 4));
+        }
+    }
+
+    char chip_clean[24];
+    snprintf(chip_clean, sizeof(chip_clean), "%s", (chip && chip[0]) ? chip : "ESP32");
+    for (char *p = chip_clean; *p; p++) {
+        if (*p == ' ' || *p == '/' || *p == '\\') *p = '_';
+    }
+
+    char sz_tag[20];
+    format_size_tag(save_bytes, sz_tag, sizeof(sz_tag));
+
+    struct stat st;
+    for (int idx = 1; idx < 100; idx++) {
+        if (idx == 1) {
+            snprintf(out_name, out_name_sz, "[DUMP]_%s_%s_%s_0x%lX.bin",
+                     chip_clean, mac4, sz_tag, (unsigned long)offset);
+        } else {
+            snprintf(out_name, out_name_sz, "[DUMP]_%s_%s_%s_%d_0x%lX.bin",
+                     chip_clean, mac4, sz_tag, idx, (unsigned long)offset);
+        }
+        snprintf(out_path, out_path_sz, "%s/%s", base_dir, out_name);
+        if (stat(out_path, &st) != 0) {
+            return;
+        }
+    }
+}
+
+static void do_read_flash(uint32_t offset, uint32_t req_size, bool trim_ff)
+{
+    if (!s_dev_hdl || s_dev_disconnected) {
+        set_status_msg(FLASHER_STATE_ERROR, "No USB target connected");
+        return;
+    }
+
+    storage_status_t stor;
+    fw_store_get_storage_status(&stor);
+    if (!stor.sd_mounted) {
+        set_status_msg(FLASHER_STATE_ERROR, "Please insert microSD card to save dump");
+        ui_post_log("[READ] Aborted: microSD card not mounted");
+        board_hw_beep_err();
+        return;
+    }
+
+    const char *base_dir = fw_store_get_active_base(true);
+    if (!base_dir) {
+        set_status_msg(FLASHER_STATE_ERROR, "SD storage unavailable");
+        board_hw_beep_err();
+        return;
+    }
+
+    /* Prevent Auto-Flash from overwriting this board when it resets after read */
+    s_auto_armed = false;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_status.state = FLASHER_STATE_READING;
+    s_status.progress_pct = 0;
+    s_status.bytes_written = 0;
+    s_status.bytes_total = req_size;
+    s_status.elapsed_ms = 0;
+    s_status.speed_kbps = 0;
+    snprintf(s_status.status_msg, sizeof(s_status.status_msg), "Connecting to read flash...");
+    xSemaphoreGive(s_lock);
+    ui_notify_flasher_changed();
+
+    esp_loader_t loader;
+    usb_loader_port_t port;
+    int64_t t_start = esp_timer_get_time();
+
+    esp_loader_error_t err = connect_and_probe(&loader, &port, true);
+    if (err != ESP_LOADER_SUCCESS) {
+        finish_loader_and_run_target(&loader, false);
+        s_last_flash_end_us = esp_timer_get_time();
+        set_status_msg(FLASHER_STATE_ERROR, "Read connect failed: %s", loader_err_str(err));
+        ui_post_log("[READ] Connect failed: %s", loader_err_str(err));
+        board_hw_beep_err();
+        return;
+    }
+
+    uint32_t chip_flash = s_status.flash_size_bytes;
+    if (chip_flash == 0) {
+        chip_flash = 4U * 1024U * 1024U;
+    }
+    if (offset >= chip_flash) {
+        finish_loader_and_run_target(&loader, true);
+        s_last_flash_end_us = esp_timer_get_time();
+        set_status_msg(FLASHER_STATE_ERROR, "Offset 0x%lX exceeds flash size", (unsigned long)offset);
+        board_hw_beep_err();
+        return;
+    }
+
+    uint32_t read_len = 0;
+    if (req_size == USB_READ_SIZE_SMART) {
+        offset = 0;
+        set_status_msg(FLASHER_STATE_READING, "Smart-probing 0x8000 partition table...");
+        uint32_t smart_end = probe_smart_read_end(&loader, chip_flash);
+        if (smart_end > 0) {
+            read_len = smart_end;
+        } else {
+            read_len = (chip_flash < 4U * 1024U * 1024U) ? chip_flash : (4U * 1024U * 1024U);
+        }
+    } else if (req_size == USB_READ_SIZE_FULL) {
+        read_len = chip_flash - offset;
+    } else {
+        read_len = req_size;
+    }
+
+    if (offset + read_len > chip_flash) {
+        read_len = chip_flash - offset;
+    }
+    /* Align to 4KB boundary */
+    read_len = (read_len + 4095U) & ~4095U;
+    if (offset + read_len > chip_flash) {
+        read_len = chip_flash - offset;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_status.bytes_total = read_len;
+    xSemaphoreGive(s_lock);
+
+    ui_post_log("[READ] Dumping %s @ 0x%lX (%lu KB%s)...",
+                s_status.chip_name, (unsigned long)offset,
+                (unsigned long)(read_len / 1024U),
+                trim_ff ? ", trim-0xFF" : ", raw");
+
+    /* Stage in 32MB PSRAM if <= 16MB for max speed and zero SDMMC contention */
+    uint8_t *psram_buf = NULL;
+    if (read_len <= 16U * 1024U * 1024U) {
+        psram_buf = heap_caps_malloc(read_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+
+    uint8_t *chunk_buf = NULL;
+    FILE *stream_fp = NULL;
+    char tmp_path[FW_PATH_MAX] = {0};
+    if (!psram_buf) {
+        chunk_buf = heap_caps_malloc(READ_CHUNK_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!chunk_buf) chunk_buf = malloc(READ_CHUNK_SIZE);
+        if (!chunk_buf) {
+            finish_loader_and_run_target(&loader, true);
+            s_last_flash_end_us = esp_timer_get_time();
+            set_status_msg(FLASHER_STATE_ERROR, "Out of memory for flash read");
+            board_hw_beep_err();
+            return;
+        }
+        fw_store_ensure_dir(base_dir);
+        snprintf(tmp_path, sizeof(tmp_path), "%s/.dump_tmp.bin", base_dir);
+        stream_fp = fopen(tmp_path, "wb");
+        if (!stream_fp) {
+            free(chunk_buf);
+            finish_loader_and_run_target(&loader, true);
+            s_last_flash_end_us = esp_timer_get_time();
+            set_status_msg(FLASHER_STATE_ERROR, "Failed to open SD file");
+            board_hw_beep_err();
+            return;
+        }
+    }
+
+    uint32_t done = 0;
+    int64_t t_last_ui = 0;
+
+    if (loader._stub_running) {
+        ui_post_log("[READ] Fast Pipelined Stub mode (8x inflight, 32KB window)");
+        err = pipelined_stub_read_flash(offset, read_len, psram_buf, stream_fp, chunk_buf, t_start);
+    } else {
+        ui_post_log("[READ] ROM fallback mode (slower, stub unavailable)");
+        while (done < read_len) {
+            if (s_dev_disconnected) {
+                ui_post_log("[READ] USB disconnected at 0x%lX", (unsigned long)(offset + done));
+                err = ESP_LOADER_ERROR_FAIL;
+                break;
+            }
+            uint32_t want = read_len - done;
+            if (want > READ_CHUNK_SIZE) want = READ_CHUNK_SIZE;
+
+            uint8_t *dst = psram_buf ? (psram_buf + done) : chunk_buf;
+            err = esp_loader_flash_read(&loader, dst, offset + done, want);
+            if (err != ESP_LOADER_SUCCESS) {
+                ui_post_log("[READ] flash_read failed at 0x%lX: %s",
+                            (unsigned long)(offset + done), loader_err_str(err));
+                break;
+            }
+
+            if (stream_fp) {
+                if (fwrite(chunk_buf, 1, want, stream_fp) != want) {
+                    ui_post_log("[READ] SD write failed");
+                    err = ESP_LOADER_ERROR_FAIL;
+                    break;
+                }
+            }
+
+            done += want;
+
+            int64_t now = esp_timer_get_time();
+            if (now - t_last_ui > 150000 || done == read_len) {
+                t_last_ui = now;
+                uint32_t elapsed_ms = (uint32_t)((now - t_start) / 1000LL);
+                float kbps = (elapsed_ms > 50) ? ((float)done / (float)elapsed_ms) : 0.0f;
+                uint8_t pct = (uint8_t)((uint64_t)done * 100ULL / read_len);
+
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                s_status.bytes_written = done;
+                s_status.progress_pct = pct;
+                s_status.elapsed_ms = elapsed_ms;
+                s_status.speed_kbps = kbps;
+                snprintf(s_status.status_msg, sizeof(s_status.status_msg),
+                         "Reading %u%% (%.0f KB/s) - %lu/%lu KB",
+                         pct, kbps, (unsigned long)(done / 1024U), (unsigned long)(read_len / 1024U));
+                xSemaphoreGive(s_lock);
+                ui_notify_flasher_changed();
+            }
+        }
+    }
+
+    finish_loader_and_run_target(&loader, true);
+    s_last_flash_end_us = esp_timer_get_time();
+
+    if (err != ESP_LOADER_SUCCESS) {
+        if (psram_buf) heap_caps_free(psram_buf);
+        if (chunk_buf) free(chunk_buf);
+        if (stream_fp) {
+            fclose(stream_fp);
+            unlink(tmp_path);
+        }
+        set_status_msg(FLASHER_STATE_ERROR, "Read failed: %s", loader_err_str(err));
+        board_hw_beep_err();
+        return;
+    }
+
+    uint32_t save_bytes = read_len;
+    if (psram_buf && trim_ff && save_bytes > 4096U) {
+        /* Trim trailing 4KB sectors that are completely 0xFF (erased flash) */
+        uint32_t end = save_bytes;
+        while (end > 4096U) {
+            bool all_ff = true;
+            const uint8_t *sec = psram_buf + end - 4096U;
+            for (uint32_t i = 0; i < 4096U; i++) {
+                if (sec[i] != 0xFF) {
+                    all_ff = false;
+                    break;
+                }
+            }
+            if (!all_ff) break;
+            end -= 4096U;
+        }
+        if (end < save_bytes) {
+            ui_post_log("[READ] Trimmed empty 0xFF tail: %lu KB -> %lu KB",
+                        (unsigned long)(save_bytes / 1024U), (unsigned long)(end / 1024U));
+            save_bytes = end;
+        }
+    }
+
+    char out_path[FW_PATH_MAX] = {0};
+    char out_name[FW_NAME_MAX] = {0};
+    fw_store_ensure_dir(base_dir);
+    build_unique_dump_path(base_dir, s_status.chip_name, s_status.mac_str,
+                           offset, save_bytes,
+                           out_path, sizeof(out_path), out_name, sizeof(out_name));
+
+    bool saved_ok = false;
+    if (psram_buf) {
+        set_status_msg(FLASHER_STATE_READING, "Saving %s (%lu KB) to SD...",
+                       out_name, (unsigned long)((save_bytes + 1023U) / 1024U));
+        FILE *fp = fopen(out_path, "wb");
+        if (fp) {
+            saved_ok = true;
+            uint32_t pos = 0;
+            while (pos < save_bytes) {
+                uint32_t n = save_bytes - pos;
+                if (n > 32768U) n = 32768U;
+                if (fwrite(psram_buf + pos, 1, n, fp) != n) {
+                    saved_ok = false;
+                    break;
+                }
+                pos += n;
+                vTaskDelay(1);
+            }
+            fflush(fp);
+            fclose(fp);
+            if (!saved_ok) unlink(out_path);
+        }
+        heap_caps_free(psram_buf);
+    } else if (stream_fp) {
+        fflush(stream_fp);
+        fclose(stream_fp);
+        free(chunk_buf);
+        saved_ok = (rename(tmp_path, out_path) == 0);
+        if (!saved_ok) unlink(tmp_path);
+    }
+
+    uint32_t total_ms = (uint32_t)((esp_timer_get_time() - t_start) / 1000LL);
+    float avg_kbps = (total_ms > 50) ? ((float)read_len / (float)total_ms) : 0.0f;
+
+    if (!saved_ok) {
+        set_status_msg(FLASHER_STATE_ERROR, "SD save failed for dump");
+        ui_post_log("[READ] Failed writing %s", out_path);
+        board_hw_beep_err();
+        return;
+    }
+
+    fw_store_scan();
+    ui_notify_firmware_changed();
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_status.progress_pct = 100;
+    s_status.elapsed_ms = total_ms;
+    s_status.speed_kbps = avg_kbps;
+    xSemaphoreGive(s_lock);
+
+    set_status_msg(FLASHER_STATE_SUCCESS, "READ OK! Saved %s (%.1fs)", out_name, total_ms / 1000.0f);
+    ui_post_log("[READ] Saved to SD: %s (%lu KB in %.1fs, %.1f KB/s)",
+                out_name, (unsigned long)((save_bytes + 1023U) / 1024U),
+                total_ms / 1000.0f, avg_kbps);
+    board_hw_beep_ok();
+}
+
 static void do_reset_target(void)
 {
     if (!s_dev_hdl || s_dev_disconnected) {
@@ -989,6 +1699,10 @@ static void usb_worker_task(void *arg)
             do_flash(&s_job_fw);
             break;
 
+        case CMD_READ_FLASH:
+            do_read_flash(cmd.read_offset, cmd.read_size, cmd.read_trim_ff);
+            break;
+
         case CMD_ERASE:
             do_erase();
             break;
@@ -1010,7 +1724,7 @@ esp_err_t usb_flasher_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
     s_cmd_queue = xQueueCreate(8, sizeof(worker_cmd_t));
-    s_rx_stream = xStreamBufferCreate(16384, 1);
+    s_rx_stream = xStreamBufferCreate(65536, 1);
 
     snprintf(s_status.status_msg, sizeof(s_status.status_msg), "Waiting for USB target...");
 
@@ -1150,6 +1864,18 @@ bool usb_flasher_cmd_flash(const fw_entry_t *fw)
     s_job_fw = *fw;
     xSemaphoreGive(s_lock);
     worker_cmd_t cmd = { .type = CMD_FLASH };
+    return xQueueSend(s_cmd_queue, &cmd, 0) == pdTRUE;
+}
+
+bool usb_flasher_cmd_read_flash(uint32_t offset, uint32_t size, bool trim_ff)
+{
+    if (!s_cmd_queue) return false;
+    worker_cmd_t cmd = {
+        .type = CMD_READ_FLASH,
+        .read_offset = offset,
+        .read_size = size,
+        .read_trim_ff = trim_ff,
+    };
     return xQueueSend(s_cmd_queue, &cmd, 0) == pdTRUE;
 }
 

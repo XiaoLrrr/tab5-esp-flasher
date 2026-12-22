@@ -36,6 +36,7 @@ typedef struct {
     char chip_hint[24];
     fw_source_t source;
     fw_type_t type;
+    bool is_dumped;
     uint32_t total_size;
     int segment_count;
     fw_segment_t segments[FW_MAX_SEGMENTS];
@@ -56,6 +57,7 @@ typedef enum {
     FLASHER_STATE_CONNECTED,
     FLASHER_STATE_IDENTIFYING,
     FLASHER_STATE_FLASHING,
+    FLASHER_STATE_READING,
     FLASHER_STATE_ERASING,
     FLASHER_STATE_SUCCESS,
     FLASHER_STATE_ERROR,

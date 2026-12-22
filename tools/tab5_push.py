@@ -362,7 +362,7 @@ button.sec{background:#475569;} button.sec:hover{background:#334155;}
 table{width:100%;border-collapse:collapse;font-size:14px;}
 th,td{padding:8px;border-bottom:1px solid #334155;text-align:left;word-break:break-all;}
 .tag{display:inline-block;padding:2px 7px;border-radius:5px;font-size:12px;font-weight:600;}
-.tag.sd{background:#166534;color:#bbf7d0;} .tag.int{background:#1d4ed8;color:#bfdbfe;}
+.tag.sd{background:#166534;color:#bbf7d0;} .tag.int{background:#1d4ed8;color:#bfdbfe;} .tag.dump{background:#6b21a8;color:#f3e8ff;margin-left:4px;}
 .msg{font-size:13px;color:#38bdf8;margin-top:8px;min-height:20px;}
 .msg.ok{color:#4ade80;} .msg.err{color:#f87171;}
 </style></head><body><div class='wrap'>
@@ -473,6 +473,12 @@ async function loadList(){
       sp.className = 'tag ' + (f.source === 'SD' ? 'sd' : 'int');
       sp.textContent = f.source;
       tdSrc.appendChild(sp);
+      if(f.dumped){
+        const dp = document.createElement('span');
+        dp.className = 'tag dump';
+        dp.textContent = 'DUMP';
+        tdSrc.appendChild(dp);
+      }
 
       const tdType = document.createElement('td');
       tdType.textContent = f.type + ' (' + f.segs + ')';

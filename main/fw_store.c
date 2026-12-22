@@ -294,6 +294,9 @@ static void add_single_bin_locked(const char *full_path, const char *name,
     snprintf(e->root_path, sizeof(e->root_path), "%s", full_path);
     e->source = src;
     e->type = FW_TYPE_SINGLE_BIN;
+    e->is_dumped = (strncmp(name, "[DUMP]", 6) == 0 ||
+                    strncmp(name, "[READ]", 6) == 0 ||
+                    strncmp(name, "DUMP_", 5) == 0);
     e->total_size = size;
     e->segment_count = 1;
     e->segments[0].offset = guess_offset_from_name(name);

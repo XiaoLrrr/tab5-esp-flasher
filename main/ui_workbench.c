@@ -95,10 +95,21 @@ static lv_obj_t *s_lbl_status = NULL;
 static lv_obj_t *s_bar_prog = NULL;
 static lv_obj_t *s_lbl_prog_pct = NULL;
 static lv_obj_t *s_btn_flash = NULL;
+static lv_obj_t *s_btn_read = NULL;
 static lv_obj_t *s_btn_ident = NULL;
 static lv_obj_t *s_btn_erase = NULL;
 static lv_obj_t *s_btn_reset = NULL;
 static lv_obj_t *s_lbl_counts = NULL;
+
+/* Read Flash modal widgets */
+static lv_obj_t *s_read_modal = NULL;
+static lv_obj_t *s_read_sz_btns[6] = {0};
+static lv_obj_t *s_read_off_btns[3] = {0};
+static lv_obj_t *s_sw_read_trim = NULL;
+static lv_obj_t *s_lbl_read_preview = NULL;
+static uint32_t  s_read_sel_size = USB_READ_SIZE_SMART; /* Default: Smart partition-table auto-size */
+static uint32_t  s_read_sel_offset = 0;
+static bool      s_read_trim_ff = true;
 
 /* Right panel C: terminal */
 static lv_obj_t *s_btn_tab_serial = NULL;
@@ -254,8 +265,9 @@ static void update_selected_fw_detail(void)
     char detail[384];
     int pos = 0;
     if (s_selected_fw.type == FW_TYPE_SINGLE_BIN) {
-        pos = snprintf(detail, sizeof(detail), "%s\nSize: %lu KB  |  Offset: 0x%lX",
+        pos = snprintf(detail, sizeof(detail), "%s\n%sSize: %lu KB  |  Offset: 0x%lX",
                        s_selected_fw.name,
+                       s_selected_fw.is_dumped ? "[DUMP] " : "",
                        (unsigned long)((s_selected_fw.total_size + 1023) / 1024),
                        (unsigned long)s_selected_fw.segments[0].offset);
     } else {
@@ -284,17 +296,22 @@ static void update_selected_fw_detail(void)
 
 static void update_fw_list_selection_styles(void)
 {
+    static fw_entry_t tmp;
     uint32_t cnt = lv_obj_get_child_count(s_fw_list);
     for (uint32_t i = 0; i < cnt; i++) {
         lv_obj_t *item = lv_obj_get_child(s_fw_list, (int32_t)i);
         if (!item) continue;
         bool sel = ((int)i == s_selected_fw_idx);
-        lv_obj_set_style_bg_color(item, sel ? lv_color_hex(0x1E3A5F) : COL_CARD, 0);
-        lv_obj_set_style_border_color(item, sel ? COL_ACCENT : COL_BORDER, 0);
+        bool dumped = (fw_store_get_entry((int)i, &tmp) && tmp.is_dumped);
+        lv_obj_set_style_bg_color(item, sel ? lv_color_hex(0x1E3A5F) :
+                                  (dumped ? lv_color_hex(0x211938) : COL_CARD), 0);
+        lv_obj_set_style_border_color(item, sel ? COL_ACCENT :
+                                      (dumped ? lv_color_hex(0x7C3AED) : COL_BORDER), 0);
         lv_obj_set_style_border_width(item, sel ? 2 : 1, 0);
         lv_obj_t *l_meta = lv_obj_get_child(item, 1);
         if (l_meta) {
-            lv_obj_set_style_text_color(l_meta, sel ? lv_color_hex(0x7DD3FC) : COL_MUTED, 0);
+            lv_obj_set_style_text_color(l_meta, dumped ? lv_color_hex(0xC084FC) :
+                                        (sel ? lv_color_hex(0x7DD3FC) : COL_MUTED), 0);
         }
     }
 }
@@ -352,8 +369,10 @@ static void rebuild_firmware_list_ui(void)
 
         lv_obj_t *item = lv_obj_create(s_fw_list);
         lv_obj_set_size(item, LV_PCT(100), LV_SIZE_CONTENT);
-        lv_obj_set_style_bg_color(item, sel ? lv_color_hex(0x1E3A5F) : COL_CARD, 0);
-        lv_obj_set_style_border_color(item, sel ? COL_ACCENT : COL_BORDER, 0);
+        lv_obj_set_style_bg_color(item, sel ? lv_color_hex(0x1E3A5F) :
+                                  (e.is_dumped ? lv_color_hex(0x211938) : COL_CARD), 0);
+        lv_obj_set_style_border_color(item, sel ? COL_ACCENT :
+                                      (e.is_dumped ? lv_color_hex(0x7C3AED) : COL_BORDER), 0);
         lv_obj_set_style_border_width(item, sel ? 2 : 1, 0);
         lv_obj_set_style_radius(item, 8, 0);
         lv_obj_set_style_pad_all(item, 10, 0);
@@ -378,6 +397,11 @@ static void rebuild_firmware_list_ui(void)
                      (unsigned long)((e.total_size + 1023) / 1024),
                      e.chip_hint[0] ? " | " : "",
                      e.chip_hint);
+        } else if (e.is_dumped) {
+            snprintf(meta, sizeof(meta), "[%s] [DUMP] BIN @ 0x%lX | %lu KB",
+                     e.source == FW_SOURCE_SDCARD ? "SD" : "INT",
+                     (unsigned long)e.segments[0].offset,
+                     (unsigned long)((e.total_size + 1023) / 1024));
         } else {
             snprintf(meta, sizeof(meta), "[%s] BIN @ 0x%lX | %lu KB",
                      e.source == FW_SOURCE_SDCARD ? "SD" : "INT",
@@ -387,7 +411,8 @@ static void rebuild_firmware_list_ui(void)
         lv_obj_t *l_meta = lv_label_create(item);
         lv_label_set_text(l_meta, meta);
         lv_obj_set_style_text_font(l_meta, &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_color(l_meta, sel ? lv_color_hex(0x7DD3FC) : COL_MUTED, 0);
+        lv_obj_set_style_text_color(l_meta, e.is_dumped ? lv_color_hex(0xC084FC) :
+                                    (sel ? lv_color_hex(0x7DD3FC) : COL_MUTED), 0);
     }
 
     update_selected_fw_detail();
@@ -870,6 +895,216 @@ static void open_power_modal(void)
 
 static void on_btn_bat_top(lv_event_t *e) { (void)e; open_power_modal(); }
 
+/* ==================== Read Flash to SD Modal ==================== */
+
+static const uint32_t s_read_sz_vals[6] = {
+    USB_READ_SIZE_SMART,
+    1U * 1024U * 1024U,
+    2U * 1024U * 1024U,
+    4U * 1024U * 1024U,
+    8U * 1024U * 1024U,
+    USB_READ_SIZE_FULL,
+};
+static const char *s_read_sz_names[6] = { "Smart", "1 MB", "2 MB", "4 MB", "8 MB", "Full" };
+static const uint32_t s_read_off_vals[3] = { 0x0, 0x1000, 0x10000 };
+static const char *s_read_off_names[3] = { "0x0", "0x1000", "0x10000" };
+
+static void update_read_modal_ui(void)
+{
+    if (s_read_sel_size == USB_READ_SIZE_SMART) {
+        s_read_sel_offset = 0;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (!s_read_sz_btns[i]) continue;
+        bool active = (s_read_sel_size == s_read_sz_vals[i]);
+        lv_obj_set_style_bg_color(s_read_sz_btns[i], active ? lv_color_hex(0x7C3AED) : lv_color_hex(0x334155), 0);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (!s_read_off_btns[i]) continue;
+        bool active = (s_read_sel_offset == s_read_off_vals[i]);
+        lv_obj_set_style_bg_color(s_read_off_btns[i], active ? lv_color_hex(0x0284C7) : lv_color_hex(0x334155), 0);
+    }
+    if (s_lbl_read_preview) {
+        char buf[180];
+        if (s_read_sel_size == USB_READ_SIZE_SMART) {
+            snprintf(buf, sizeof(buf),
+                     "Smart Mode: auto-reads 0x8000 partition table -> dumps exact app firmware only -> [DUMP]_<Chip>_<MAC>_<Size>_0x0.bin");
+        } else {
+            const char *sz_s = "Full";
+            for (int i = 0; i < 6; i++) {
+                if (s_read_sel_size == s_read_sz_vals[i]) {
+                    sz_s = s_read_sz_names[i];
+                    break;
+                }
+            }
+            snprintf(buf, sizeof(buf),
+                     "Save to SD: /sdcard/firmware/[DUMP]_<Chip>_<MAC>_%s_0x%lX.bin%s",
+                     sz_s, (unsigned long)s_read_sel_offset,
+                     s_read_trim_ff ? " (Trim 0xFF)" : "");
+        }
+        lv_label_set_text(s_lbl_read_preview, buf);
+    }
+}
+
+static void close_read_modal(void)
+{
+    if (s_read_modal) {
+        lv_obj_delete(s_read_modal);
+        s_read_modal = NULL;
+        memset(s_read_sz_btns, 0, sizeof(s_read_sz_btns));
+        memset(s_read_off_btns, 0, sizeof(s_read_off_btns));
+        s_sw_read_trim = NULL;
+        s_lbl_read_preview = NULL;
+    }
+}
+
+static void on_read_sz_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx >= 0 && idx < 6) {
+        s_read_sel_size = s_read_sz_vals[idx];
+        update_read_modal_ui();
+    }
+}
+
+static void on_read_off_click(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx >= 0 && idx < 3) {
+        s_read_sel_offset = s_read_off_vals[idx];
+        update_read_modal_ui();
+    }
+}
+
+static void on_read_trim_sw(lv_event_t *e)
+{
+    s_read_trim_ff = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    update_read_modal_ui();
+}
+
+static void on_read_cancel(lv_event_t *e) { (void)e; close_read_modal(); }
+
+static void on_read_start(lv_event_t *e)
+{
+    (void)e;
+    uint32_t off = s_read_sel_offset;
+    uint32_t sz = s_read_sel_size;
+    bool trim = s_read_trim_ff;
+    close_read_modal();
+    usb_flasher_cmd_read_flash(off, sz, trim);
+}
+
+static void open_read_modal(void)
+{
+    if (s_read_modal) return;
+
+    s_read_modal = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_read_modal, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(s_read_modal, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_read_modal, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(s_read_modal, 0, 0);
+
+    lv_obj_t *box = make_card(s_read_modal, 620, 354);
+    lv_obj_center(box);
+    lv_obj_set_style_pad_all(box, 18, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(box, 12, 0);
+
+    lv_obj_t *lt = lv_label_create(box);
+    lv_label_set_text(lt, LV_SYMBOL_UPLOAD "  Read Target Firmware to SD Card  [DUMP]");
+    lv_obj_set_style_text_font(lt, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(lt, lv_color_hex(0xC084FC), 0);
+
+    /* Size selector row */
+    lv_obj_t *lsz = lv_label_create(box);
+    lv_label_set_text(lsz, "Read Mode (Smart = exact used firmware only; Full = entire chip):");
+    lv_obj_set_style_text_font(lsz, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(lsz, COL_MUTED, 0);
+
+    lv_obj_t *sz_row = lv_obj_create(box);
+    lv_obj_set_size(sz_row, LV_PCT(100), 42);
+    lv_obj_set_style_bg_opa(sz_row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(sz_row, 0, 0);
+    lv_obj_set_style_pad_all(sz_row, 0, 0);
+    lv_obj_set_flex_flow(sz_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(sz_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(sz_row, LV_OBJ_FLAG_SCROLLABLE);
+
+    for (int i = 0; i < 6; i++) {
+        s_read_sz_btns[i] = make_btn(sz_row, s_read_sz_names[i], lv_color_hex(0x334155),
+                                     88, 38, on_read_sz_click, (void *)(intptr_t)i, NULL);
+    }
+
+    /* Offset + Trim row */
+    lv_obj_t *opt_row = lv_obj_create(box);
+    lv_obj_set_size(opt_row, LV_PCT(100), 44);
+    lv_obj_set_style_bg_opa(opt_row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(opt_row, 0, 0);
+    lv_obj_set_style_pad_all(opt_row, 0, 0);
+    lv_obj_set_flex_flow(opt_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(opt_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(opt_row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *off_grp = lv_obj_create(opt_row);
+    lv_obj_set_size(off_grp, LV_SIZE_CONTENT, 40);
+    lv_obj_set_style_bg_opa(off_grp, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(off_grp, 0, 0);
+    lv_obj_set_style_pad_all(off_grp, 0, 0);
+    lv_obj_set_flex_flow(off_grp, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(off_grp, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(off_grp, 6, 0);
+    lv_obj_clear_flag(off_grp, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *lo = lv_label_create(off_grp);
+    lv_label_set_text(lo, "Offset:");
+    lv_obj_set_style_text_color(lo, COL_TEXT, 0);
+    for (int i = 0; i < 3; i++) {
+        s_read_off_btns[i] = make_btn(off_grp, s_read_off_names[i], lv_color_hex(0x334155),
+                                      0, 34, on_read_off_click, (void *)(intptr_t)i, NULL);
+    }
+
+    lv_obj_t *trim_grp = lv_obj_create(opt_row);
+    lv_obj_set_size(trim_grp, LV_SIZE_CONTENT, 40);
+    lv_obj_set_style_bg_opa(trim_grp, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(trim_grp, 0, 0);
+    lv_obj_set_style_pad_all(trim_grp, 0, 0);
+    lv_obj_set_flex_flow(trim_grp, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(trim_grp, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(trim_grp, 8, 0);
+    lv_obj_clear_flag(trim_grp, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *ltrim = lv_label_create(trim_grp);
+    lv_label_set_text(ltrim, "Trim 0xFF Tail");
+    lv_obj_set_style_text_color(ltrim, COL_TEXT, 0);
+    s_sw_read_trim = lv_switch_create(trim_grp);
+    if (s_read_trim_ff) lv_obj_add_state(s_sw_read_trim, LV_STATE_CHECKED);
+    lv_obj_add_event_cb(s_sw_read_trim, on_read_trim_sw, LV_EVENT_VALUE_CHANGED, NULL);
+
+    /* Destination tag preview */
+    s_lbl_read_preview = lv_label_create(box);
+    lv_obj_set_width(s_lbl_read_preview, LV_PCT(100));
+    lv_label_set_long_mode(s_lbl_read_preview, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(s_lbl_read_preview, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_lbl_read_preview, lv_color_hex(0x7DD3FC), 0);
+
+    /* Action buttons */
+    lv_obj_t *brow = lv_obj_create(box);
+    lv_obj_set_size(brow, LV_PCT(100), 48);
+    lv_obj_set_style_bg_opa(brow, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(brow, 0, 0);
+    lv_obj_set_style_pad_all(brow, 0, 0);
+    lv_obj_set_flex_flow(brow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(brow, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(brow, 12, 0);
+    lv_obj_clear_flag(brow, LV_OBJ_FLAG_SCROLLABLE);
+
+    make_btn(brow, "Cancel", lv_color_hex(0x475569), 130, 44, on_read_cancel, NULL, NULL);
+    make_btn(brow, LV_SYMBOL_UPLOAD " Start Read to SD", lv_color_hex(0x7C3AED), 210, 44,
+             on_read_start, NULL, NULL);
+
+    update_read_modal_ui();
+}
+
+static void on_btn_read_fw(lv_event_t *e) { (void)e; open_read_modal(); }
+
 /* ==================== Button Event Handlers ==================== */
 
 static void on_btn_wifi_top(lv_event_t *e) { (void)e; open_wifi_modal(); }
@@ -951,7 +1186,8 @@ static void on_btn_flash_baud(lv_event_t *e)
     flasher_status_t st;
     usb_flasher_get_status(&st);
     uint32_t next = (st.flash_baud == 115200) ? 460800 :
-                    (st.flash_baud == 460800) ? 921600 : 115200;
+                    (st.flash_baud == 460800) ? 921600 :
+                    (st.flash_baud == 921600) ? 1500000 : 115200;
     usb_flasher_set_flash_baud(next);
 }
 
@@ -1071,13 +1307,14 @@ static void update_flasher_widgets(void)
     if (st.state == FLASHER_STATE_SUCCESS) bar_col = COL_SUCCESS;
     else if (st.state == FLASHER_STATE_ERROR) bar_col = COL_DANGER;
     else if (st.state == FLASHER_STATE_ERASING) bar_col = COL_WARN;
+    else if (st.state == FLASHER_STATE_READING) bar_col = lv_color_hex(0xA855F7);
     lv_obj_set_style_bg_color(s_bar_prog, bar_col, LV_PART_INDICATOR);
 
     char ptxt[48];
-    if (st.state == FLASHER_STATE_FLASHING && st.speed_kbps > 0.1f) {
+    if ((st.state == FLASHER_STATE_FLASHING || st.state == FLASHER_STATE_READING) && st.speed_kbps > 0.1f) {
         snprintf(ptxt, sizeof(ptxt), "%u%%   (%.1f KB/s)", st.progress_pct, st.speed_kbps);
     } else if (st.state == FLASHER_STATE_SUCCESS) {
-        snprintf(ptxt, sizeof(ptxt), "100%%  PASS (%.1fs)", st.elapsed_ms / 1000.0f);
+        snprintf(ptxt, sizeof(ptxt), "100%%  DONE (%.1fs)", st.elapsed_ms / 1000.0f);
     } else if (st.state == FLASHER_STATE_ERROR) {
         snprintf(ptxt, sizeof(ptxt), "ERROR");
     } else {
@@ -1091,17 +1328,20 @@ static void update_flasher_widgets(void)
     lv_label_set_text(s_lbl_counts, cnt);
 
     bool busy = (st.state == FLASHER_STATE_FLASHING ||
+                 st.state == FLASHER_STATE_READING ||
                  st.state == FLASHER_STATE_ERASING ||
                  st.state == FLASHER_STATE_IDENTIFYING);
     bool can_op = st.connected && !busy;
 
     if (can_op) {
         lv_obj_clear_state(s_btn_flash, LV_STATE_DISABLED);
+        lv_obj_clear_state(s_btn_read, LV_STATE_DISABLED);
         lv_obj_clear_state(s_btn_ident, LV_STATE_DISABLED);
         lv_obj_clear_state(s_btn_erase, LV_STATE_DISABLED);
         lv_obj_clear_state(s_btn_reset, LV_STATE_DISABLED);
     } else {
         lv_obj_add_state(s_btn_flash, LV_STATE_DISABLED);
+        lv_obj_add_state(s_btn_read, LV_STATE_DISABLED);
         lv_obj_add_state(s_btn_ident, LV_STATE_DISABLED);
         lv_obj_add_state(s_btn_erase, LV_STATE_DISABLED);
         lv_obj_add_state(s_btn_reset, LV_STATE_DISABLED);
@@ -1440,7 +1680,7 @@ void ui_workbench_init(lv_display_t *disp)
     lv_obj_add_event_cb(s_sw_md5, on_sw_md5, LV_EVENT_VALUE_CHANGED, NULL);
 
     /* Flash Baud selector */
-    make_btn(dev_bot, "Baud:460k", lv_color_hex(0x334155), 116, 36,
+    make_btn(dev_bot, "Baud:921k", lv_color_hex(0x334155), 116, 36,
              on_btn_flash_baud, NULL, &s_lbl_flash_baud);
 
     /* 3B. Progress & Action Controls Card (compact 824 x 134 to leave big room for log) */
@@ -1501,7 +1741,7 @@ void ui_workbench_init(lv_display_t *disp)
     lv_obj_set_style_text_color(s_lbl_prog_pct, lv_color_hex(0xFFFFFF), 0);
     lv_obj_center(s_lbl_prog_pct);
 
-    /* Main Action Buttons Row */
+    /* Main Action Buttons Row (5 buttons fit cleanly in 804px: 242+132+134+128+128 + 4*8 = 796px) */
     lv_obj_t *btn_row = lv_obj_create(card_act);
     lv_obj_set_size(btn_row, LV_PCT(100), 46);
     lv_obj_set_style_bg_opa(btn_row, LV_OPA_TRANSP, 0);
@@ -1509,20 +1749,22 @@ void ui_workbench_init(lv_display_t *disp)
     lv_obj_set_style_pad_all(btn_row, 0, 0);
     lv_obj_set_flex_flow(btn_row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(btn_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(btn_row, 10, 0);
+    lv_obj_set_style_pad_column(btn_row, 8, 0);
     lv_obj_clear_flag(btn_row, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *lbl_f = NULL;
-    s_btn_flash = make_btn(btn_row, LV_SYMBOL_DOWNLOAD "  FLASH FIRMWARE", COL_SUCCESS,
-                           300, 42, on_btn_flash, NULL, &lbl_f);
+    s_btn_flash = make_btn(btn_row, LV_SYMBOL_DOWNLOAD " FLASH", COL_SUCCESS,
+                           242, 42, on_btn_flash, NULL, &lbl_f);
     lv_obj_set_style_text_font(lbl_f, &lv_font_montserrat_18, 0);
 
+    s_btn_read  = make_btn(btn_row, LV_SYMBOL_UPLOAD " Read", lv_color_hex(0x7C3AED),
+                           132, 42, on_btn_read_fw, NULL, NULL);
     s_btn_ident = make_btn(btn_row, LV_SYMBOL_EYE_OPEN " Identify", lv_color_hex(0x0284C7),
-                           155, 42, on_btn_identify, NULL, NULL);
+                           134, 42, on_btn_identify, NULL, NULL);
     s_btn_erase = make_btn(btn_row, LV_SYMBOL_TRASH " Erase", lv_color_hex(0xB91C1C),
-                           145, 42, on_btn_erase, NULL, NULL);
+                           128, 42, on_btn_erase, NULL, NULL);
     s_btn_reset = make_btn(btn_row, LV_SYMBOL_REFRESH " Reset", lv_color_hex(0x475569),
-                           145, 42, on_btn_reset, NULL, NULL);
+                           128, 42, on_btn_reset, NULL, NULL);
 
     /* 3C. Serial Monitor & Log Terminal (expanded 824 x 366 -> +92px taller!) */
     lv_obj_t *card_term = make_card(scr, 824, 366);

@@ -72,7 +72,7 @@ static const char INDEX_HTML[] =
 "table{width:100%;border-collapse:collapse;font-size:14px;}"
 "th,td{padding:8px;border-bottom:1px solid #334155;text-align:left;}"
 ".tag{display:inline-block;padding:2px 7px;border-radius:5px;font-size:12px;background:#334155;}"
-".tag.sd{background:#166534;color:#bbf7d0;} .tag.int{background:#1d4ed8;color:#bfdbfe;}"
+".tag.sd{background:#166534;color:#bbf7d0;} .tag.int{background:#1d4ed8;color:#bfdbfe;} .tag.dump{background:#6b21a8;color:#f3e8ff;margin-left:4px;}"
 ".msg{font-size:13px;color:#38bdf8;margin-top:8px;min-height:18px;}"
 "</style></head><body><div class='wrap'>"
 "<h1>M5Stack Tab5 ESP32 Offline Flasher</h1>"
@@ -111,7 +111,7 @@ static const char INDEX_HTML[] =
 " for(const f of d.items){"
 "  const tr=document.createElement('tr');"
 "  tr.innerHTML='<td><b>'+f.name+'</b></td>'"
-"   +'<td><span class=\"tag '+(f.source==='SD'?'sd':'int')+'\">'+f.source+'</span></td>'"
+"   +'<td><span class=\"tag '+(f.source==='SD'?'sd':'int')+'\">'+f.source+'</span>'+(f.dumped?'<span class=\"tag dump\">DUMP</span>':'')+'</td>'"
 "   +'<td>'+f.type+' ('+f.segs+')</td>'"
 "   +'<td>'+(f.size/1024).toFixed(1)+' KB</td>'"
 "   +'<td><button class=\"danger\" onclick=\"delItem(\\''+encodeURIComponent(f.path)+'\\')\">Delete</button></td>';"
@@ -238,6 +238,7 @@ static esp_err_t handle_api_list(httpd_req_t *req)
             cJSON_AddStringToObject(o, "path", e->root_path);
             cJSON_AddStringToObject(o, "source", e->source == FW_SOURCE_SDCARD ? "SD" : "INT");
             cJSON_AddStringToObject(o, "type", e->type == FW_TYPE_IDF_BUNDLE ? "IDF-Bundle" : "Single-BIN");
+            cJSON_AddBoolToObject(o, "dumped", e->is_dumped);
             cJSON_AddNumberToObject(o, "segs", e->segment_count);
             cJSON_AddNumberToObject(o, "size", e->total_size);
             cJSON_AddItemToArray(arr, o);

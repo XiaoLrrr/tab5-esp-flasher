@@ -188,6 +188,7 @@ static void handle_list(uint8_t seq)
             cJSON_AddStringToObject(o, "path", e->root_path);
             cJSON_AddStringToObject(o, "source", e->source == FW_SOURCE_SDCARD ? "SD" : "INT");
             cJSON_AddStringToObject(o, "type", e->type == FW_TYPE_IDF_BUNDLE ? "IDF-Bundle" : "Single-BIN");
+            cJSON_AddBoolToObject(o, "dumped", e->is_dumped);
             cJSON_AddNumberToObject(o, "segs", e->segment_count);
             cJSON_AddNumberToObject(o, "size", e->total_size);
             cJSON_AddItemToArray(arr, o);
